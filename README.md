@@ -198,6 +198,22 @@ python -m autosign.main
     }
   ]
 }
+成功后再发言
+  {
+      "id": "test-send",
+      "enabled": true,
+      "name": "群A早上签到",
+      "chat": "-ssssssssss",
+      "time": "15:08",
+      "actions": [
+        {
+          "type": "checkin",
+          "text": "/sign",
+          "success_keywords": ["签到成功", "打卡成功", "已签到"],
+          "wait_seconds": 8
+        }
+      ]
+    },
 ```
 
 ## 字段说明
@@ -220,6 +236,7 @@ cp .env.example .env
 mkdir -p config data
 cp config.example.json config/config.json
 ```
+首次跑容器：docker compose run --rm autosign python scripts/create_session.py获取TG_SESSION
 
 2. 编辑 `.env` 和 `config/config.json`。
 
@@ -228,7 +245,6 @@ cp config.example.json config/config.json
 ```bash
 docker compose up -d --build
 ```
-
 4. 查看日志：
 
 ```bash
