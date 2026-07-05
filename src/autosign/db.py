@@ -1,0 +1,156 @@
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+
+
+class Database:
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def migrate(self) -> None:
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        applied = {
+            row["version"]
+            for row in self.conn.execute("SELECT version FROM schema_migrations")
+        }
+
+        if 1 not in applied:
+            self._apply_v1()
+            self.conn.execute("INSERT INTO schema_migrations(version) VALUES (1)")
+
+        self.conn.commit()
+
+    def _apply_v1(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS task_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                run_date TEXT NOT NULL,
+                scheduled_time TEXT NOT NULL,
+                status TEXT NOT NULL,
+                message TEXT,
+                started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                finished_at TEXT,
+                UNIQUE(task_id, run_date)
+            );
+
+            CREATE TABLE IF NOT EXISTS action_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_run_id INTEGER NOT NULL,
+                action_index INTEGER NOT NULL,
+                action_type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                request_text TEXT,
+                response_text TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(task_run_id) REFERENCES task_runs(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS message_state (
+                task_id TEXT PRIMARY KEY,
+                next_index INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
+    def has_run(self, task_id: str, run_date: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM task_runs WHERE task_id = ? AND run_date = ?",
+            (task_id, run_date),
+        ).fetchone()
+        return row is not None
+
+    def start_run(self, task_id: str, run_date: str, scheduled_time: str) -> int | None:
+        try:
+            cur = self.conn.execute(
+                """
+                INSERT INTO task_runs(task_id, run_date, scheduled_time, status)
+                VALUES (?, ?, ?, 'running')
+                """,
+                (task_id, run_date, scheduled_time),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid)
+        except sqlite3.IntegrityError:
+            return None
+
+    def finish_run(self, run_id: int, status: str, message: str = "") -> None:
+        self.conn.execute(
+            """
+            UPDATE task_runs
+            SET status = ?, message = ?, finished_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (status, message[:2000], run_id),
+        )
+        self.conn.commit()
+
+    def log_action(
+        self,
+        run_id: int,
+        action_index: int,
+        action_type: str,
+        status: str,
+        request_text: str = "",
+        response_text: str = "",
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO action_logs(
+                task_run_id, action_index, action_type, status, request_text, response_text
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, action_index, action_type, status, request_text, response_text[:4000]),
+        )
+        self.conn.commit()
+
+    def next_message_index(self, task_id: str, texts_count: int) -> int:
+        row = self.conn.execute(
+            "SELECT next_index FROM message_state WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        current = int(row["next_index"]) if row else 0
+        next_index = (current + 1) % max(texts_count, 1)
+        self.conn.execute(
+            """
+            INSERT INTO message_state(task_id, next_index, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(task_id) DO UPDATE SET
+                next_index = excluded.next_index,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (task_id, next_index),
+        )
+        self.conn.commit()
+        return current % texts_count
+
+    def recent_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT task_id, run_date, scheduled_time, status, message, started_at, finished_at
+            FROM task_runs
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]

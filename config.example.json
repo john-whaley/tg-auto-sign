@@ -1,0 +1,58 @@
+{
+  "timezone": "Asia/Shanghai",
+  "default_wait_seconds_after_command": 8,
+  "tasks": [
+    {
+      "id": "group_a_morning_checkin",
+      "enabled": true,
+      "name": "群A早上签到",
+      "chat": "group_a_username_or_id",
+      "time": "08:20",
+      "actions": [
+        {
+          "type": "checkin",
+          "text": "/sign",
+          "success_keywords": ["签到成功", "打卡成功", "已签到"],
+          "wait_seconds": 8
+        }
+      ]
+    },
+    {
+      "id": "group_b_evening_say",
+      "enabled": true,
+      "name": "群B晚间发言",
+      "chat": "-1001234567890",
+      "time": "21:35",
+      "actions": [
+        {
+          "type": "message",
+          "texts": [
+            "今天也来打个卡。",
+            "晚上好，冒个泡。"
+          ],
+          "mode": "rotate"
+        }
+      ]
+    },
+    {
+      "id": "group_c_checkin_and_message",
+      "enabled": false,
+      "name": "群C签到后发言",
+      "chat": "https://t.me/example_group",
+      "time": "12:10",
+      "actions": [
+        {
+          "type": "checkin",
+          "text": "/qd",
+          "success_keywords": ["签到成功"],
+          "wait_seconds": 10
+        },
+        {
+          "type": "message",
+          "texts": ["午间签到完成。"],
+          "mode": "fixed"
+        }
+      ]
+    }
+  ]
+}

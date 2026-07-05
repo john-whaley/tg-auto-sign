@@ -1,0 +1,10 @@
+services:
+  autosign:
+    build: .
+    container_name: telegram-auto-sign
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
