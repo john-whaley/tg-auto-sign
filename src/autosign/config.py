@@ -5,6 +5,10 @@ from pathlib import Path
 from typing import Any
 
 
+VALID_TIME_UNITS = {"s", "m", "h", "d"}
+VALID_SCHEDULE_TYPES = {"fixed", "interval", "random_interval"}
+
+
 @dataclass(frozen=True)
 class Settings:
     api_id: int
@@ -26,10 +30,10 @@ def load_settings() -> Settings:
     try:
         api_id = int(api_id_raw)
     except ValueError as exc:
-        raise ConfigError("TG_API_ID 必须是数字") from exc
+        raise ConfigError("TG_API_ID must be a number") from exc
 
     if not api_id or not api_hash:
-        raise ConfigError("缺少 TG_API_ID 或 TG_API_HASH")
+        raise ConfigError("Missing TG_API_ID or TG_API_HASH")
 
     return Settings(
         api_id=api_id,
@@ -43,36 +47,71 @@ def load_settings() -> Settings:
 
 def load_task_config(path: Path) -> dict[str, Any]:
     if not path.exists():
-        raise ConfigError(f"配置文件不存在: {path}")
+        raise ConfigError(f"Config file does not exist: {path}")
 
     with path.open("r", encoding="utf-8") as f:
         data = json.load(f)
 
     tasks = data.get("tasks")
     if not isinstance(tasks, list) or not tasks:
-        raise ConfigError("配置文件必须包含非空 tasks 列表")
+        raise ConfigError("Config file must contain a non-empty tasks list")
 
     ids: set[str] = set()
     for index, task in enumerate(tasks, start=1):
         if not isinstance(task, dict):
-            raise ConfigError(f"第 {index} 个 task 必须是对象")
+            raise ConfigError(f"Task #{index} must be an object")
         task_id = str(task.get("id", "")).strip()
         if not task_id:
-            raise ConfigError(f"第 {index} 个 task 缺少 id")
+            raise ConfigError(f"Task #{index} is missing id")
         if task_id in ids:
-            raise ConfigError(f"task id 重复: {task_id}")
+            raise ConfigError(f"Duplicate task id: {task_id}")
         ids.add(task_id)
         if not str(task.get("chat", "")).strip():
-            raise ConfigError(f"task {task_id} 缺少 chat")
-        if not _valid_hhmm(str(task.get("time", ""))):
-            raise ConfigError(f"task {task_id} 的 time 必须是 HH:MM，例如 08:20")
+            raise ConfigError(f"Task {task_id} is missing chat")
+        _validate_time(task_id, task.get("time"))
         actions = task.get("actions")
         if not isinstance(actions, list) or not actions:
-            raise ConfigError(f"task {task_id} 必须包含非空 actions")
+            raise ConfigError(f"Task {task_id} must contain a non-empty actions list")
         for action in actions:
             _validate_action(task_id, action)
 
     return data
+
+
+def _validate_time(task_id: str, value: Any) -> None:
+    if isinstance(value, str):
+        if not _valid_hhmm(value):
+            raise ConfigError(f"Task {task_id} time must be HH:MM, for example 08:20")
+        return
+
+    if not isinstance(value, dict):
+        raise ConfigError(f"Task {task_id} time must be a HH:MM string or schedule object")
+
+    schedule_type = value.get("type", "fixed")
+    if schedule_type not in VALID_SCHEDULE_TYPES:
+        raise ConfigError(f"Task {task_id} time.type must be fixed/interval/random_interval")
+
+    if schedule_type == "fixed":
+        at = str(value.get("at", "")).strip()
+        if not _valid_hhmm(at):
+            raise ConfigError(f"Task {task_id} fixed time.at must be HH:MM, for example 21:35")
+        return
+
+    unit = str(value.get("unit", "")).strip().lower()
+    if unit not in VALID_TIME_UNITS:
+        raise ConfigError(f"Task {task_id} time.unit must be one of s/m/h/d")
+
+    if schedule_type == "interval":
+        every = value.get("every")
+        if not isinstance(every, int) or every <= 0:
+            raise ConfigError(f"Task {task_id} interval time.every must be a positive integer")
+        return
+
+    values = value.get("values")
+    if not isinstance(values, list) or not values:
+        raise ConfigError(f"Task {task_id} random_interval time.values must be a non-empty list")
+    if not all(isinstance(item, int) and item > 0 for item in values):
+        raise ConfigError(f"Task {task_id} random_interval time.values must contain only positive integers")
 
 
 def _valid_hhmm(value: str) -> bool:
@@ -88,24 +127,24 @@ def _valid_hhmm(value: str) -> bool:
 
 def _validate_action(task_id: str, action: Any) -> None:
     if not isinstance(action, dict):
-        raise ConfigError(f"task {task_id} 的 action 必须是对象")
+        raise ConfigError(f"Task {task_id} action must be an object")
 
     action_type = action.get("type")
     if action_type == "checkin":
         if not str(action.get("text", "")).strip():
-            raise ConfigError(f"task {task_id} 的 checkin action 缺少 text")
+            raise ConfigError(f"Task {task_id} checkin action is missing text")
         keywords = action.get("success_keywords", [])
         if keywords is not None and not isinstance(keywords, list):
-            raise ConfigError(f"task {task_id} 的 success_keywords 必须是列表")
+            raise ConfigError(f"Task {task_id} success_keywords must be a list")
         return
 
     if action_type == "message":
         texts = action.get("texts")
         if not isinstance(texts, list) or not any(str(t).strip() for t in texts):
-            raise ConfigError(f"task {task_id} 的 message action 必须包含 texts")
+            raise ConfigError(f"Task {task_id} message action must contain texts")
         mode = action.get("mode", "fixed")
         if mode not in {"fixed", "rotate", "random"}:
-            raise ConfigError(f"task {task_id} 的 message mode 只能是 fixed/rotate/random")
+            raise ConfigError(f"Task {task_id} message mode must be fixed/rotate/random")
         return
 
-    raise ConfigError(f"task {task_id} 包含未知 action type: {action_type}")
+    raise ConfigError(f"Task {task_id} contains unknown action type: {action_type}")

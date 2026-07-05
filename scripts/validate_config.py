@@ -18,7 +18,7 @@ def main() -> None:
     enabled = [task for task in config["tasks"] if task.get("enabled", True)]
     print(f"配置有效: {path}")
     print(f"任务总数: {len(config['tasks'])}，启用: {len(enabled)}")
-    for task in sorted(enabled, key=lambda item: item["time"]):
+    for task in sorted(enabled, key=lambda item: str(item["time"])):
         print(f"- {task['time']} {task.get('name', task['id'])} -> {task['chat']}")
 
 

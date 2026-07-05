@@ -2,7 +2,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class Database:
@@ -34,6 +34,10 @@ class Database:
         if 1 not in applied:
             self._apply_v1()
             self.conn.execute("INSERT INTO schema_migrations(version) VALUES (1)")
+
+        if 2 not in applied:
+            self._apply_v2()
+            self.conn.execute("INSERT INTO schema_migrations(version) VALUES (2)")
 
         self.conn.commit()
 
@@ -72,12 +76,55 @@ class Database:
             """
         )
 
+    def _apply_v2(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS schedule_state (
+                task_id TEXT PRIMARY KEY,
+                next_run_at TEXT,
+                last_interval_value INTEGER,
+                last_interval_unit TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
     def has_run(self, task_id: str, run_date: str) -> bool:
         row = self.conn.execute(
             "SELECT 1 FROM task_runs WHERE task_id = ? AND run_date = ?",
             (task_id, run_date),
         ).fetchone()
         return row is not None
+
+    def get_next_run_at(self, task_id: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT next_run_at FROM schedule_state WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        return str(row["next_run_at"]) if row and row["next_run_at"] else None
+
+    def set_next_run_at(
+        self,
+        task_id: str,
+        next_run_at: str,
+        interval_value: int | None = None,
+        interval_unit: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO schedule_state(
+                task_id, next_run_at, last_interval_value, last_interval_unit, updated_at
+            ) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(task_id) DO UPDATE SET
+                next_run_at = excluded.next_run_at,
+                last_interval_value = excluded.last_interval_value,
+                last_interval_unit = excluded.last_interval_unit,
+                updated_at = CURRENT_TIMESTAMP
+            """
+            ,
+            (task_id, next_run_at, interval_value, interval_unit),
+        )
+        self.conn.commit()
 
     def start_run(self, task_id: str, run_date: str, scheduled_time: str) -> int | None:
         try:
