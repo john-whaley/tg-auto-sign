@@ -2,7 +2,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class Database:
@@ -38,6 +38,10 @@ class Database:
         if 2 not in applied:
             self._apply_v2()
             self.conn.execute("INSERT INTO schema_migrations(version) VALUES (2)")
+
+        if 3 not in applied:
+            self._apply_v3()
+            self.conn.execute("INSERT INTO schema_migrations(version) VALUES (3)")
 
         self.conn.commit()
 
@@ -89,10 +93,26 @@ class Database:
             """
         )
 
-    def has_run(self, task_id: str, run_date: str) -> bool:
+    def _apply_v3(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS chat_message_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                chat_key TEXT NOT NULL,
+                sent_at TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chat_message_events_chat_sent
+            ON chat_message_events(chat_key, sent_at);
+            """
+        )
+
+    def has_run(self, task_id: str, run_key: str) -> bool:
         row = self.conn.execute(
             "SELECT 1 FROM task_runs WHERE task_id = ? AND run_date = ?",
-            (task_id, run_date),
+            (task_id, run_key),
         ).fetchone()
         return row is not None
 
@@ -120,20 +140,51 @@ class Database:
                 last_interval_value = excluded.last_interval_value,
                 last_interval_unit = excluded.last_interval_unit,
                 updated_at = CURRENT_TIMESTAMP
-            """
-            ,
+            """,
             (task_id, next_run_at, interval_value, interval_unit),
         )
         self.conn.commit()
 
-    def start_run(self, task_id: str, run_date: str, scheduled_time: str) -> int | None:
+    def clear_next_run_at(self, task_id: str) -> None:
+        self.conn.execute(
+            """
+            UPDATE schedule_state
+            SET next_run_at = NULL, updated_at = CURRENT_TIMESTAMP
+            WHERE task_id = ?
+            """,
+            (task_id,),
+        )
+        self.conn.commit()
+
+    def has_chat_message_between(self, chat_key: str, start_at: str, end_at: str) -> bool:
+        row = self.conn.execute(
+            """
+            SELECT 1 FROM chat_message_events
+            WHERE chat_key = ? AND sent_at >= ? AND sent_at <= ?
+            LIMIT 1
+            """,
+            (chat_key, start_at, end_at),
+        ).fetchone()
+        return row is not None
+
+    def add_chat_message_event(self, task_id: str, chat_key: str, sent_at: str) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO chat_message_events(task_id, chat_key, sent_at)
+            VALUES (?, ?, ?)
+            """,
+            (task_id, chat_key, sent_at),
+        )
+        self.conn.commit()
+
+    def start_run(self, task_id: str, run_key: str, scheduled_time: str) -> int | None:
         try:
             cur = self.conn.execute(
                 """
                 INSERT INTO task_runs(task_id, run_date, scheduled_time, status)
                 VALUES (?, ?, ?, 'running')
                 """,
-                (task_id, run_date, scheduled_time),
+                (task_id, run_key, scheduled_time),
             )
             self.conn.commit()
             return int(cur.lastrowid)

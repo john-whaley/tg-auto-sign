@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import random
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -17,6 +17,8 @@ UNIT_SECONDS = {
     "d": 24 * 60 * 60,
 }
 
+DEFAULT_QUIET_PERIOD = {"enabled": True, "start": "00:30", "end": "08:30"}
+
 
 class DailyScheduler:
     def __init__(self, config: dict[str, Any], db: Database, tg: TelegramUserClient):
@@ -26,6 +28,7 @@ class DailyScheduler:
         self.timezone = ZoneInfo(config.get("timezone", "Asia/Shanghai"))
         self.default_wait = int(config.get("default_wait_seconds_after_command", 8))
         self.poll_seconds = int(config.get("poll_seconds", 20))
+        self.fixed_gap_minutes = int(config.get("fixed_message_gap_minutes", 3))
 
     async def run_forever(self) -> None:
         logger.info("Scheduler started, timezone: %s", self.timezone.key)
@@ -48,11 +51,32 @@ class DailyScheduler:
             if due_key is None or self.db.has_run(task["id"], due_key):
                 continue
 
+            schedule = self._schedule(task)
+            chat_key = self._chat_key(task)
+
+            if schedule["type"] == "fixed" and self._should_delay_fixed(task, now, due_key):
+                delayed_at = now + timedelta(minutes=self.fixed_gap_minutes)
+                self.db.set_next_run_at(task["id"], delayed_at.isoformat())
+                logger.info("Fixed task delayed once: %s -> %s", task["id"], delayed_at.isoformat())
+                continue
+
+            if schedule["type"] != "fixed" and self._should_delay_after_recent_message(chat_key, now):
+                delayed_at = now + timedelta(minutes=self.fixed_gap_minutes)
+                self.db.set_next_run_at(task["id"], delayed_at.isoformat())
+                logger.info("Interval task delayed by recent same-chat message: %s -> %s", task["id"], delayed_at.isoformat())
+                continue
+
             run_id = self.db.start_run(task["id"], due_key, self._schedule_label(task))
             if run_id is None:
                 continue
 
-            await self._execute_task(run_id, task, due_key)
+            if schedule["type"] != "fixed" and self._is_quiet_time(task, now):
+                self.db.finish_run(run_id, "skipped", "Skipped by quiet_period")
+                logger.info("Task skipped by quiet_period: %s", task["id"])
+                self._schedule_next_if_needed(task, now)
+                continue
+
+            await self._execute_task(run_id, task, due_key, chat_key, now)
             self._schedule_next_if_needed(task, now)
 
     def _due_key(self, task: dict[str, Any], now: datetime) -> str | None:
@@ -60,6 +84,12 @@ class DailyScheduler:
         schedule_type = schedule["type"]
 
         if schedule_type == "fixed":
+            delayed_at = self._fixed_delayed_at(task, now)
+            if delayed_at:
+                if now >= delayed_at:
+                    return f"{now.date().isoformat()}#delayed"
+                return None
+
             hour, minute = [int(part) for part in schedule["at"].split(":")]
             scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if scheduled <= now < scheduled + timedelta(minutes=2):
@@ -70,20 +100,36 @@ class DailyScheduler:
         if not next_run_at:
             return None
 
-        try:
-            due_at = datetime.fromisoformat(next_run_at)
-        except ValueError:
+        due_at = self._parse_datetime(next_run_at)
+        if due_at is None:
             logger.warning("Invalid next_run_at for task %s, running now", task["id"])
             return self._interval_due_key(now)
-
-        if due_at.tzinfo is None:
-            due_at = due_at.replace(tzinfo=self.timezone)
-        else:
-            due_at = due_at.astimezone(self.timezone)
 
         if now >= due_at:
             return self._interval_due_key(now)
         return None
+
+    def _fixed_delayed_at(self, task: dict[str, Any], now: datetime) -> datetime | None:
+        next_run_at = self.db.get_next_run_at(task["id"])
+        if not next_run_at:
+            return None
+        delayed_at = self._parse_datetime(next_run_at)
+        if delayed_at is None:
+            self.db.clear_next_run_at(task["id"])
+            return None
+        if delayed_at.date() != now.date():
+            self.db.clear_next_run_at(task["id"])
+            return None
+        return delayed_at
+
+    def _parse_datetime(self, value: str) -> datetime | None:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=self.timezone)
+        return parsed.astimezone(self.timezone)
 
     def _needs_initial_schedule(self, task: dict[str, Any]) -> bool:
         schedule = self._schedule(task)
@@ -92,6 +138,7 @@ class DailyScheduler:
     def _schedule_next_if_needed(self, task: dict[str, Any], now: datetime) -> None:
         schedule = self._schedule(task)
         if schedule["type"] == "fixed":
+            self.db.clear_next_run_at(task["id"])
             return
 
         value = self._interval_value(schedule)
@@ -105,6 +152,37 @@ class DailyScheduler:
             value,
             unit,
         )
+
+    def _should_delay_fixed(self, task: dict[str, Any], now: datetime, due_key: str) -> bool:
+        if self.fixed_gap_minutes <= 0 or due_key.endswith("#delayed"):
+            return False
+        chat_key = self._chat_key(task)
+        start_at = (now - timedelta(minutes=self.fixed_gap_minutes)).isoformat()
+        end_at = (now + timedelta(minutes=self.fixed_gap_minutes)).isoformat()
+        return self.db.has_chat_message_between(chat_key, start_at, end_at)
+
+    def _should_delay_after_recent_message(self, chat_key: str, now: datetime) -> bool:
+        if self.fixed_gap_minutes <= 0:
+            return False
+        start_at = (now - timedelta(minutes=self.fixed_gap_minutes)).isoformat()
+        return self.db.has_chat_message_between(chat_key, start_at, now.isoformat())
+
+    def _is_quiet_time(self, task: dict[str, Any], now: datetime) -> bool:
+        period = task.get("quiet_period", self.config.get("quiet_period", DEFAULT_QUIET_PERIOD))
+        if period is None:
+            period = DEFAULT_QUIET_PERIOD
+        if period.get("enabled", True) is False:
+            return False
+        start = self._parse_hhmm(period.get("start", DEFAULT_QUIET_PERIOD["start"]))
+        end = self._parse_hhmm(period.get("end", DEFAULT_QUIET_PERIOD["end"]))
+        current = now.time().replace(second=0, microsecond=0)
+        if start <= end:
+            return start <= current < end
+        return current >= start or current < end
+
+    def _parse_hhmm(self, value: str) -> time:
+        hour, minute = [int(part) for part in str(value).split(":")]
+        return time(hour=hour, minute=minute)
 
     def _schedule(self, task: dict[str, Any]) -> dict[str, Any]:
         raw = task["time"]
@@ -131,20 +209,35 @@ class DailyScheduler:
         values = ",".join(str(item) for item in schedule["values"])
         return f"random [{values}]{schedule['unit']}"
 
-    async def _execute_task(self, run_id: int, task: dict[str, Any], due_key: str) -> None:
+    def _chat_key(self, task: dict[str, Any]) -> str:
+        return str(normalize_chat(task["chat"]))
+
+    async def _execute_task(
+        self,
+        run_id: int,
+        task: dict[str, Any],
+        due_key: str,
+        chat_key: str,
+        started_at: datetime,
+    ) -> None:
         name = task.get("name") or task["id"]
         chat = normalize_chat(task["chat"])
         logger.info("Executing task: %s [%s]", name, due_key)
 
         try:
+            message_sent = False
             for index, action in enumerate(task["actions"], start=1):
                 action_type = action["type"]
                 if action_type == "checkin":
                     await self._run_checkin(run_id, index, chat, action)
                 elif action_type == "message":
                     await self._run_message(run_id, index, task["id"], chat, action)
+                    message_sent = True
                 else:
                     raise ValueError(f"Unknown action type: {action_type}")
+
+            if message_sent:
+                self.db.add_chat_message_event(task["id"], chat_key, started_at.isoformat())
 
             self.db.finish_run(run_id, "success", "Task completed")
             logger.info("Task completed: %s", name)

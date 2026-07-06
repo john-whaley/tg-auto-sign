@@ -7,9 +7,11 @@
 - 每个群组可以设置固定时间，例如 `08:20`、`21:35`。
 - 支持循环间隔，例如每 `30m` 发一次。
 - 支持随机间隔，例如从 `[20, 35, 60]` 里随机选择分钟数作为下一次间隔。
+- 循环和随机间隔默认在 `00:30` 到 `08:30` 不发言，时间间隔仍然照常计算。
+- 同一群组内固定时间发言和其他发言相隔太近时，会临时顺延 3 分钟。
 - 支持同一个任务里先签到再发言。
 - 发言内容支持固定、轮换、随机三种模式。
-- 使用 SQLite 保存执行记录、轮换状态和下一次运行时间。
+- 使用 SQLite 保存执行记录、轮换状态、下一次运行时间和同群发言记录。
 - 数据库有迁移表，后续更新代码不会删除原有数据。
 - Docker 部署时 `./data` 挂载为数据卷，升级镜像不会覆盖数据库和会话数据。
 
@@ -63,9 +65,9 @@ python -m autosign.main
 
 ## time 配置说明
 
-`time` 现在支持三种写法。
+`time` 支持三种写法。
 
-### 1. 固定时间，默认写法
+### 1. 固定时间
 
 每天在指定时间执行一次：
 
@@ -82,6 +84,8 @@ python -m autosign.main
 }
 ```
 
+固定时间发言不受 `quiet_period` 限制。
+
 ### 2. 循环间隔
 
 比如每 30 分钟执行一次：
@@ -94,7 +98,7 @@ python -m autosign.main
 }
 ```
 
-首次启动时不会立刻执行，而是先安排到 `30m` 后执行。每次执行完成后，再计算下一次时间。
+首次启动时不会立刻执行，而是先安排到 `30m` 后执行。每次到点后，无论发送、跳过还是顺延，都会按规则继续计算。
 
 ### 3. 随机间隔
 
@@ -119,18 +123,59 @@ python -m autosign.main
 - `h`: 小时
 - `d`: 天
 
-例子：
+## 静默时段
+
+循环发言和随机间隔发言默认在 `00:30` 到 `08:30` 不发言。到点如果处于静默时段，程序会记录为 `skipped`，然后继续按照你的间隔配置计算下一次时间，不会等到 `08:30` 补发。
+
+全局配置：
 
 ```json
-{"type": "interval", "every": 10, "unit": "s"}
+"quiet_period": {
+  "enabled": true,
+  "start": "00:30",
+  "end": "08:30"
+}
 ```
 
-```json
-{"type": "interval", "every": 2, "unit": "h"}
-```
+单个任务可以覆盖全局配置：
 
 ```json
-{"type": "random_interval", "values": [1, 2, 3], "unit": "d"}
+"quiet_period": {
+  "enabled": true,
+  "start": "01:00",
+  "end": "09:00"
+}
+```
+
+如果某个循环/随机任务不想限制静默时段：
+
+```json
+"quiet_period": {
+  "enabled": false
+}
+```
+
+静默时段支持跨天，例如 `23:30` 到 `07:00`。
+
+## 同群 3 分钟避让
+
+默认配置：
+
+```json
+"fixed_message_gap_minutes": 3
+```
+
+规则：
+
+- 固定时间发言到点时，如果同一个群组在前 3 分钟内已经有本程序发过言，这次固定发言会临时延后 3 分钟。
+- 如果循环/随机发言刚好在固定发言之后 3 分钟内到点，也会临时延后 3 分钟。
+- 这个延后只影响当前群组、当前这一次；第二天固定时间仍然按原配置执行。
+- 这里统计的是本程序发出的 `message` 动作，不包含签到命令。
+
+如果你不想启用避让，可以设置：
+
+```json
+"fixed_message_gap_minutes": 0
 ```
 
 ## 完整配置例子
@@ -198,22 +243,6 @@ python -m autosign.main
     }
   ]
 }
-成功后再发言
-  {
-      "id": "test-send",
-      "enabled": true,
-      "name": "群A早上签到",
-      "chat": "-ssssssssss",
-      "time": "15:08",
-      "actions": [
-        {
-          "type": "checkin",
-          "text": "/sign",
-          "success_keywords": ["签到成功", "打卡成功", "已签到"],
-          "wait_seconds": 8
-        }
-      ]
-    },
 ```
 
 ## 字段说明
@@ -221,6 +250,7 @@ python -m autosign.main
 - `id`: 你自己定义的任务编号，必须唯一。
 - `chat`: 群组用户名、公开链接、或群组数字 ID，例如 `-1001234567890`。
 - `time`: 执行时间，可以是固定时间、循环间隔、随机间隔。
+- `quiet_period`: 循环/随机任务的禁止发言时间段。
 - `actions`: 按顺序执行的动作。
 - `checkin.text`: 发送到群里的签到文本，例如 `/sign`、`签到`、`/qd`。
 - `checkin.success_keywords`: 如果配置了关键词，必须在群回复中命中才算成功。
@@ -236,7 +266,6 @@ cp .env.example .env
 mkdir -p config data
 cp config.example.json config/config.json
 ```
-首次跑容器：docker compose run --rm autosign python scripts/create_session.py获取TG_SESSION
 
 2. 编辑 `.env` 和 `config/config.json`。
 
@@ -245,6 +274,7 @@ cp config.example.json config/config.json
 ```bash
 docker compose up -d --build
 ```
+
 4. 查看日志：
 
 ```bash
@@ -268,7 +298,7 @@ docker compose up -d --build
 
 程序启动时会执行数据库迁移。新增表或字段会通过迁移追加，不会重建或清空已有数据库。
 
-这次新增的循环和随机间隔会写入 `schedule_state` 表，用来保存每个任务的下一次运行时间。
+本次新增的同群避让记录会写入 `chat_message_events` 表，循环/随机间隔的下一次运行时间仍写入 `schedule_state` 表。
 
 ## 注意
 

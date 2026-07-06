@@ -52,6 +52,9 @@ def load_task_config(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as f:
         data = json.load(f)
 
+    _validate_quiet_period("global", data.get("quiet_period"))
+    _validate_gap_minutes(data.get("fixed_message_gap_minutes", 3))
+
     tasks = data.get("tasks")
     if not isinstance(tasks, list) or not tasks:
         raise ConfigError("Config file must contain a non-empty tasks list")
@@ -69,6 +72,7 @@ def load_task_config(path: Path) -> dict[str, Any]:
         if not str(task.get("chat", "")).strip():
             raise ConfigError(f"Task {task_id} is missing chat")
         _validate_time(task_id, task.get("time"))
+        _validate_quiet_period(task_id, task.get("quiet_period"))
         actions = task.get("actions")
         if not isinstance(actions, list) or not actions:
             raise ConfigError(f"Task {task_id} must contain a non-empty actions list")
@@ -112,6 +116,24 @@ def _validate_time(task_id: str, value: Any) -> None:
         raise ConfigError(f"Task {task_id} random_interval time.values must be a non-empty list")
     if not all(isinstance(item, int) and item > 0 for item in values):
         raise ConfigError(f"Task {task_id} random_interval time.values must contain only positive integers")
+
+
+def _validate_quiet_period(scope: str, value: Any) -> None:
+    if value is None:
+        return
+    if not isinstance(value, dict):
+        raise ConfigError(f"{scope} quiet_period must be an object")
+    if value.get("enabled", True) is False:
+        return
+    start = str(value.get("start", "")).strip()
+    end = str(value.get("end", "")).strip()
+    if not _valid_hhmm(start) or not _valid_hhmm(end):
+        raise ConfigError(f"{scope} quiet_period start/end must be HH:MM")
+
+
+def _validate_gap_minutes(value: Any) -> None:
+    if not isinstance(value, int) or value < 0:
+        raise ConfigError("fixed_message_gap_minutes must be a non-negative integer")
 
 
 def _valid_hhmm(value: str) -> bool:

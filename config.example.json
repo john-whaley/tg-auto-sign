@@ -2,6 +2,12 @@
   "timezone": "Asia/Shanghai",
   "default_wait_seconds_after_command": 8,
   "poll_seconds": 20,
+  "fixed_message_gap_minutes": 3,
+  "quiet_period": {
+    "enabled": true,
+    "start": "00:30",
+    "end": "08:30"
+  },
   "tasks": [
     {
       "id": "group_a_morning_checkin",
@@ -58,6 +64,11 @@
       "enabled": false,
       "name": "群D随机间隔发言",
       "chat": "-1009876543210",
+      "quiet_period": {
+        "enabled": true,
+        "start": "01:00",
+        "end": "09:00"
+      },
       "time": {
         "type": "random_interval",
         "values": [20, 35, 60],
