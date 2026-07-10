@@ -105,6 +105,10 @@ def _validate_time(task_id: str, value: Any) -> None:
     if unit not in VALID_TIME_UNITS:
         raise ConfigError(f"Task {task_id} time.unit must be one of s/m/h/d")
 
+    start_at = value.get("start_at")
+    if start_at is not None and not _valid_hhmm(str(start_at).strip()):
+        raise ConfigError(f"Task {task_id} time.start_at must be HH:MM, for example 02:30")
+
     if schedule_type == "interval":
         every = value.get("every")
         if not isinstance(every, int) or every <= 0:

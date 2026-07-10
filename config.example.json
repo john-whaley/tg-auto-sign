@@ -44,12 +44,13 @@
     {
       "id": "group_c_loop_message",
       "enabled": false,
-      "name": "群C每30分钟发言",
+      "name": "群C从02:30开始每30分钟发言",
       "chat": "https://t.me/example_group",
       "time": {
         "type": "interval",
         "every": 30,
-        "unit": "m"
+        "unit": "m",
+        "start_at": "02:30"
       },
       "actions": [
         {
@@ -62,7 +63,7 @@
     {
       "id": "group_d_random_message",
       "enabled": false,
-      "name": "群D随机间隔发言",
+      "name": "群D从09:00开始随机间隔发言",
       "chat": "-1009876543210",
       "quiet_period": {
         "enabled": true,
@@ -72,7 +73,8 @@
       "time": {
         "type": "random_interval",
         "values": [20, 35, 60],
-        "unit": "m"
+        "unit": "m",
+        "start_at": "09:00"
       },
       "actions": [
         {

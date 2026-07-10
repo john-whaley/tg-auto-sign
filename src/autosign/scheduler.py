@@ -44,7 +44,7 @@ class DailyScheduler:
                 continue
 
             if self._needs_initial_schedule(task):
-                self._schedule_next_if_needed(task, now)
+                self._schedule_initial_run(task, now)
                 continue
 
             due_key = self._due_key(task, now)
@@ -135,6 +135,37 @@ class DailyScheduler:
         schedule = self._schedule(task)
         return schedule["type"] != "fixed" and not self.db.get_next_run_at(task["id"])
 
+    def _schedule_initial_run(self, task: dict[str, Any], now: datetime) -> None:
+        schedule = self._schedule(task)
+        value = self._interval_value(schedule)
+        unit = schedule["unit"]
+        base_at = self._initial_base_at(schedule, now)
+        next_run_at = base_at + timedelta(seconds=value * UNIT_SECONDS[unit])
+        self.db.set_next_run_at(task["id"], next_run_at.isoformat(), value, unit)
+        logger.info(
+            "Initial run scheduled: %s at %s (base=%s, +%s%s)",
+            task["id"],
+            next_run_at.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            base_at.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            value,
+            unit,
+        )
+
+    def _initial_base_at(self, schedule: dict[str, Any], now: datetime) -> datetime:
+        start_at = schedule.get("start_at")
+        if not start_at:
+            return now
+        start_time = self._parse_hhmm(start_at)
+        base_at = now.replace(
+            hour=start_time.hour,
+            minute=start_time.minute,
+            second=0,
+            microsecond=0,
+        )
+        if base_at <= now:
+            base_at += timedelta(days=1)
+        return base_at
+
     def _schedule_next_if_needed(self, task: dict[str, Any], now: datetime) -> None:
         schedule = self._schedule(task)
         if schedule["type"] == "fixed":
@@ -205,9 +236,11 @@ class DailyScheduler:
         if schedule["type"] == "fixed":
             return schedule["at"]
         if schedule["type"] == "interval":
-            return f"every {schedule['every']}{schedule['unit']}"
+            start = f" from {schedule['start_at']}" if schedule.get("start_at") else ""
+            return f"every {schedule['every']}{schedule['unit']}{start}"
         values = ",".join(str(item) for item in schedule["values"])
-        return f"random [{values}]{schedule['unit']}"
+        start = f" from {schedule['start_at']}" if schedule.get("start_at") else ""
+        return f"random [{values}]{schedule['unit']}{start}"
 
     def _chat_key(self, task: dict[str, Any]) -> str:
         return str(normalize_chat(task["chat"]))

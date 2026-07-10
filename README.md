@@ -7,6 +7,7 @@
 - 每个群组可以设置固定时间，例如 `08:20`、`21:35`。
 - 支持循环间隔，例如每 `30m` 发一次。
 - 支持随机间隔，例如从 `[20, 35, 60]` 里随机选择分钟数作为下一次间隔。
+- 循环和随机间隔可以设置首次计时基准，例如从 `02:30` 开始计时。
 - 循环和随机间隔默认在 `00:30` 到 `08:30` 不发言，时间间隔仍然照常计算。
 - 同一群组内固定时间发言和其他发言相隔太近时，会临时顺延 3 分钟。
 - 支持同一个任务里先签到再发言。
@@ -98,7 +99,20 @@ python -m autosign.main
 }
 ```
 
-首次启动时不会立刻执行，而是先安排到 `30m` 后执行。每次到点后，无论发送、跳过还是顺延，都会按规则继续计算。
+默认首次启动时不会立刻执行，而是先安排到 `30m` 后执行。每次到点后，无论发送、跳过还是顺延，都会按规则继续计算。
+
+如果你想指定首次计时基准，可以加 `start_at`：
+
+```json
+"time": {
+  "type": "interval",
+  "every": 30,
+  "unit": "m",
+  "start_at": "02:30"
+}
+```
+
+这表示第一次计时从 `02:30` 开始，第一次发言会安排在 `02:30 + 30m = 03:00`。如果程序启动时今天的 `02:30` 已经过去，会使用明天的 `02:30` 作为首次基准点。
 
 ### 3. 随机间隔
 
@@ -113,6 +127,19 @@ python -m autosign.main
 ```
 
 `values` 必须是全数字列表，不能写字符串。
+
+随机间隔也支持 `start_at`：
+
+```json
+"time": {
+  "type": "random_interval",
+  "values": [20, 35, 60],
+  "unit": "m",
+  "start_at": "09:00"
+}
+```
+
+这表示第一次计时从 `09:00` 开始，程序会先随机选一个间隔，再安排第一次发言。例如随机到 `35m`，第一次发言就是 `09:35`。后续每次执行后继续随机下一次间隔。
 
 ### 单位
 
@@ -178,78 +205,12 @@ python -m autosign.main
 "fixed_message_gap_minutes": 0
 ```
 
-## 完整配置例子
-
-固定时间发言：
-
-```json
-{
-  "id": "group_b_evening_say",
-  "enabled": true,
-  "name": "群B晚间发言",
-  "chat": "-1001234567890",
-  "time": "21:35",
-  "actions": [
-    {
-      "type": "message",
-      "texts": ["今天也来打个卡。", "晚上好，冒个泡。"],
-      "mode": "rotate"
-    }
-  ]
-}
-```
-
-循环发言：
-
-```json
-{
-  "id": "group_c_loop_message",
-  "enabled": true,
-  "name": "群C每30分钟发言",
-  "chat": "https://t.me/example_group",
-  "time": {
-    "type": "interval",
-    "every": 30,
-    "unit": "m"
-  },
-  "actions": [
-    {
-      "type": "message",
-      "texts": ["定时冒泡。", "保持活跃。"],
-      "mode": "rotate"
-    }
-  ]
-}
-```
-
-随机间隔发言：
-
-```json
-{
-  "id": "group_d_random_message",
-  "enabled": true,
-  "name": "群D随机间隔发言",
-  "chat": "-1009876543210",
-  "time": {
-    "type": "random_interval",
-    "values": [20, 35, 60],
-    "unit": "m"
-  },
-  "actions": [
-    {
-      "type": "message",
-      "texts": ["随机时间发一条。", "这条是随机间隔触发的。"],
-      "mode": "random"
-    }
-  ]
-}
-```
-
 ## 字段说明
 
 - `id`: 你自己定义的任务编号，必须唯一。
 - `chat`: 群组用户名、公开链接、或群组数字 ID，例如 `-1001234567890`。
 - `time`: 执行时间，可以是固定时间、循环间隔、随机间隔。
+- `time.start_at`: 循环/随机任务的首次计时基准，格式 `HH:MM`，可选。
 - `quiet_period`: 循环/随机任务的禁止发言时间段。
 - `actions`: 按顺序执行的动作。
 - `checkin.text`: 发送到群里的签到文本，例如 `/sign`、`签到`、`/qd`。
@@ -269,18 +230,19 @@ cp config.example.json config/config.json
 
 2. 编辑 `.env` 和 `config/config.json`。
 
-3. 构建并运行：
-
+3. 如果你要在 Docker 里生成 session：
 
 ```bash
 docker compose run --rm autosign python scripts/create_session.py
 ```
 
+4. 构建并运行：
+
 ```bash
 docker compose up -d --build
 ```
 
-4. 查看日志：
+5. 查看日志：
 
 ```bash
 docker compose logs -f autosign
@@ -303,7 +265,7 @@ docker compose up -d --build
 
 程序启动时会执行数据库迁移。新增表或字段会通过迁移追加，不会重建或清空已有数据库。
 
-本次新增的同群避让记录会写入 `chat_message_events` 表，循环/随机间隔的下一次运行时间仍写入 `schedule_state` 表。
+同群避让记录会写入 `chat_message_events` 表，循环/随机间隔的下一次运行时间写入 `schedule_state` 表。
 
 ## 注意
 
