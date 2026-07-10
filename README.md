@@ -271,6 +271,11 @@ cp config.example.json config/config.json
 
 3. 构建并运行：
 
+
+```bash
+docker compose run --rm autosign python scripts/create_session.py
+```
+
 ```bash
 docker compose up -d --build
 ```
