@@ -17,6 +17,11 @@ class Settings:
     config_path: Path
     db_path: Path
     log_level: str
+    device_model: str
+    system_version: str
+    app_version: str
+    lang_code: str
+    system_lang_code: str
 
 
 class ConfigError(ValueError):
@@ -42,6 +47,11 @@ def load_settings() -> Settings:
         config_path=Path(os.getenv("CONFIG_PATH", "config/config.json")),
         db_path=Path(os.getenv("DB_PATH", "data/autosign.sqlite3")),
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        device_model=os.getenv("TG_DEVICE_MODEL", "Desktop").strip() or "Desktop",
+        system_version=os.getenv("TG_SYSTEM_VERSION", "Linux").strip() or "Linux",
+        app_version=os.getenv("TG_APP_VERSION", "AutoSign 1.0").strip() or "AutoSign 1.0",
+        lang_code=os.getenv("TG_LANG_CODE", "zh").strip() or "zh",
+        system_lang_code=os.getenv("TG_SYSTEM_LANG_CODE", "zh-CN").strip() or "zh-CN",
     )
 
 
