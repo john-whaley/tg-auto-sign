@@ -44,29 +44,7 @@ python scripts/create_session.py
 
 把输出的 `TG_SESSION` 填回 `.env`。这个字符串等同于登录态，不要泄露。
 
-5. 可选：为这个账号生成一套固定客户端标识。
-
-```powershell
-python scripts/generate_client_profile.py --env-file .env
-```
-
-这个脚本会写入：
-
-```env
-TG_DEVICE_MODEL=...
-TG_SYSTEM_VERSION=...
-TG_APP_VERSION=...
-TG_LANG_CODE=...
-TG_SYSTEM_LANG_CODE=...
-```
-
-每个账号/容器建议生成一次后固定保存，不要每次部署都重新生成。如果你确实要覆盖旧值，可以加：
-
-```powershell
-python scripts/generate_client_profile.py --env-file .env --force
-```
-
-6. 编辑 `config/config.json`，设置群组、时间、签到命令和发言内容。
+5. 编辑 `config/config.json`，设置群组、时间、签到命令和发言内容。
 
 可以先校验配置：
 
@@ -74,7 +52,7 @@ python scripts/generate_client_profile.py --env-file .env --force
 python scripts/validate_config.py
 ```
 
-7. 启动：
+6. 启动：
 
 ```powershell
 $env:PYTHONPATH="src"
@@ -258,21 +236,13 @@ cp config.example.json config/config.json
 docker compose run --rm autosign python scripts/create_session.py
 ```
 
-4. 为这个账号生成一次固定客户端标识：
-
-```bash
-docker compose run --rm autosign python scripts/generate_client_profile.py --env-file .env
-```
-
-如果你有多个实例，就在每个实例自己的目录里分别执行一次。生成后保持 `.env` 不变。
-
-5. 构建并运行：
+4. 构建并运行：
 
 ```bash
 docker compose up -d --build
 ```
 
-6. 查看日志：
+5. 查看日志：
 
 ```bash
 docker compose logs -f autosign
