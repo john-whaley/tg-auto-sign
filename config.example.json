@@ -33,10 +33,7 @@
       "actions": [
         {
           "type": "message",
-          "texts": [
-            "今天也来打个卡。",
-            "晚上好，冒个泡。"
-          ],
+          "texts": ["今天也来打个卡。", "晚上好，冒个泡。"],
           "mode": "rotate"
         }
       ]
@@ -81,6 +78,29 @@
           "type": "message",
           "texts": ["随机时间发一条。", "这条是随机间隔触发的。"],
           "mode": "random"
+        }
+      ]
+    },
+    {
+      "id": "multi_group_random_message",
+      "enabled": false,
+      "name": "多群随机间隔轮流发言",
+      "chat": [
+        "-1001111111111",
+        "-1002222222222",
+        "-1003333333333"
+      ],
+      "time": {
+        "type": "random_interval",
+        "values": [33, 42, 58],
+        "unit": "m",
+        "start_at": "22:10"
+      },
+      "actions": [
+        {
+          "type": "message",
+          "texts": ["文本1", "文本2", "文本3", "文本4"],
+          "mode": "rotate"
         }
       ]
     }

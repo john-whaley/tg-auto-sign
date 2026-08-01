@@ -69,9 +69,8 @@ def load_task_config(path: Path) -> dict[str, Any]:
         if task_id in ids:
             raise ConfigError(f"Duplicate task id: {task_id}")
         ids.add(task_id)
-        if not str(task.get("chat", "")).strip():
-            raise ConfigError(f"Task {task_id} is missing chat")
         _validate_time(task_id, task.get("time"))
+        _validate_chat(task_id, task.get("chat"), task.get("time"))
         _validate_quiet_period(task_id, task.get("quiet_period"))
         actions = task.get("actions")
         if not isinstance(actions, list) or not actions:
@@ -80,6 +79,30 @@ def load_task_config(path: Path) -> dict[str, Any]:
             _validate_action(task_id, action)
 
     return data
+
+
+def _validate_chat(task_id: str, value: Any, time_value: Any) -> None:
+    if isinstance(value, str):
+        if not value.strip():
+            raise ConfigError(f"Task {task_id} is missing chat")
+        return
+
+    if not isinstance(value, list) or not value:
+        raise ConfigError(f"Task {task_id} chat must be a non-empty string or list")
+
+    if not all(isinstance(item, str) and item.strip() for item in value):
+        raise ConfigError(f"Task {task_id} chat list must contain only non-empty strings")
+
+    if _schedule_type(time_value) == "fixed" and len(value) > 1:
+        raise ConfigError(f"Task {task_id} fixed time does not support multiple chat values")
+
+
+def _schedule_type(value: Any) -> str:
+    if isinstance(value, str):
+        return "fixed"
+    if isinstance(value, dict):
+        return str(value.get("type", "fixed"))
+    return ""
 
 
 def _validate_time(task_id: str, value: Any) -> None:

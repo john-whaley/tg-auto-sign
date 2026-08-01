@@ -52,7 +52,8 @@ class DailyScheduler:
                 continue
 
             schedule = self._schedule(task)
-            chat_key = self._chat_key(task)
+            chat = self._select_chat(task, schedule)
+            chat_key = self._chat_key(chat)
 
             if schedule["type"] == "fixed" and self._should_delay_fixed(task, now, due_key):
                 delayed_at = now + timedelta(minutes=self.fixed_gap_minutes)
@@ -76,7 +77,7 @@ class DailyScheduler:
                 self._schedule_next_if_needed(task, now)
                 continue
 
-            await self._execute_task(run_id, task, due_key, chat_key, now)
+            await self._execute_task(run_id, task, due_key, chat, chat_key, now)
             self._schedule_next_if_needed(task, now)
 
     def _due_key(self, task: dict[str, Any], now: datetime) -> str | None:
@@ -187,7 +188,7 @@ class DailyScheduler:
     def _should_delay_fixed(self, task: dict[str, Any], now: datetime, due_key: str) -> bool:
         if self.fixed_gap_minutes <= 0 or due_key.endswith("#delayed"):
             return False
-        chat_key = self._chat_key(task)
+        chat_key = self._chat_key(self._select_chat(task, self._schedule(task)))
         start_at = (now - timedelta(minutes=self.fixed_gap_minutes)).isoformat()
         end_at = (now + timedelta(minutes=self.fixed_gap_minutes)).isoformat()
         return self.db.has_chat_message_between(chat_key, start_at, end_at)
@@ -242,19 +243,37 @@ class DailyScheduler:
         start = f" from {schedule['start_at']}" if schedule.get("start_at") else ""
         return f"random [{values}]{schedule['unit']}{start}"
 
-    def _chat_key(self, task: dict[str, Any]) -> str:
-        return str(normalize_chat(task["chat"]))
+    def _task_chats(self, task: dict[str, Any]) -> list[Any]:
+        raw = task["chat"]
+        if isinstance(raw, list):
+            return raw
+        return [raw]
+
+    def _select_chat(self, task: dict[str, Any], schedule: dict[str, Any]) -> str | int:
+        chats = self._task_chats(task)
+        if len(chats) == 1 or schedule["type"] == "fixed":
+            return normalize_chat(chats[0])
+        index = self.db.get_chat_index(task["id"], len(chats))
+        return normalize_chat(chats[index])
+
+    def _advance_chat_if_needed(self, task: dict[str, Any], schedule: dict[str, Any]) -> None:
+        chats = self._task_chats(task)
+        if len(chats) > 1 and schedule["type"] != "fixed":
+            self.db.advance_chat_index(task["id"], len(chats))
+
+    def _chat_key(self, chat: str | int) -> str:
+        return str(chat)
 
     async def _execute_task(
         self,
         run_id: int,
         task: dict[str, Any],
         due_key: str,
+        chat: str | int,
         chat_key: str,
         started_at: datetime,
     ) -> None:
         name = task.get("name") or task["id"]
-        chat = normalize_chat(task["chat"])
         logger.info("Executing task: %s [%s]", name, due_key)
 
         try:
@@ -271,6 +290,7 @@ class DailyScheduler:
 
             if message_sent:
                 self.db.add_chat_message_event(task["id"], chat_key, started_at.isoformat())
+                self._advance_chat_if_needed(task, self._schedule(task))
 
             self.db.finish_run(run_id, "success", "Task completed")
             logger.info("Task completed: %s", name)

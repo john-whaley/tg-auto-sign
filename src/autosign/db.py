@@ -2,7 +2,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class Database:
@@ -43,6 +43,10 @@ class Database:
             self._apply_v3()
             self.conn.execute("INSERT INTO schema_migrations(version) VALUES (3)")
 
+        if 4 not in applied:
+            self._apply_v4()
+            self.conn.execute("INSERT INTO schema_migrations(version) VALUES (4)")
+
         self.conn.commit()
 
     def _apply_v1(self) -> None:
@@ -73,6 +77,17 @@ class Database:
             );
 
             CREATE TABLE IF NOT EXISTS message_state (
+                task_id TEXT PRIMARY KEY,
+                next_index INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
+    def _apply_v4(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS chat_state (
                 task_id TEXT PRIMARY KEY,
                 next_index INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -174,6 +189,29 @@ class Database:
             VALUES (?, ?, ?)
             """,
             (task_id, chat_key, sent_at),
+        )
+        self.conn.commit()
+
+    def get_chat_index(self, task_id: str, chats_count: int) -> int:
+        row = self.conn.execute(
+            "SELECT next_index FROM chat_state WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        current = int(row["next_index"]) if row else 0
+        return current % max(chats_count, 1)
+
+    def advance_chat_index(self, task_id: str, chats_count: int) -> None:
+        current = self.get_chat_index(task_id, chats_count)
+        next_index = (current + 1) % max(chats_count, 1)
+        self.conn.execute(
+            """
+            INSERT INTO chat_state(task_id, next_index, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(task_id) DO UPDATE SET
+                next_index = excluded.next_index,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (task_id, next_index),
         )
         self.conn.commit()
 
