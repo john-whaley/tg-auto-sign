@@ -43,6 +43,10 @@ class DailyScheduler:
             if not task.get("enabled", True):
                 continue
 
+            schedule = self._schedule(task)
+            if schedule["type"] == "quota_random":
+                self._ensure_quota_schedule(task, now)
+
             if self._needs_initial_schedule(task):
                 self._schedule_initial_run(task, now)
                 continue
@@ -51,7 +55,6 @@ class DailyScheduler:
             if due_key is None or self.db.has_run(task["id"], due_key):
                 continue
 
-            schedule = self._schedule(task)
             chat = self._select_chat(task, schedule)
             chat_key = self._chat_key(chat)
 
@@ -63,8 +66,15 @@ class DailyScheduler:
 
             if schedule["type"] != "fixed" and self._should_delay_after_recent_message(chat_key, now):
                 delayed_at = now + timedelta(minutes=self.fixed_gap_minutes)
-                self.db.set_next_run_at(task["id"], delayed_at.isoformat())
-                logger.info("Interval task delayed by recent same-chat message: %s -> %s", task["id"], delayed_at.isoformat())
+                if schedule["type"] == "quota_random":
+                    state = self.db.get_quota_state(task["id"])
+                    if state:
+                        self.db.update_quota_planned_time(
+                            task["id"], int(state["current_index"]), delayed_at.isoformat()
+                        )
+                else:
+                    self.db.set_next_run_at(task["id"], delayed_at.isoformat())
+                logger.info("Task delayed by recent same-chat message: %s -> %s", task["id"], delayed_at.isoformat())
                 continue
 
             run_id = self.db.start_run(task["id"], due_key, self._schedule_label(task))
@@ -74,6 +84,7 @@ class DailyScheduler:
             if schedule["type"] != "fixed" and self._is_quiet_time(task, now):
                 self.db.finish_run(run_id, "skipped", "Skipped by quiet_period")
                 logger.info("Task skipped by quiet_period: %s", task["id"])
+                self._advance_quota_if_needed(task, schedule)
                 self._schedule_next_if_needed(task, now)
                 continue
 
@@ -95,6 +106,19 @@ class DailyScheduler:
             scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if scheduled <= now < scheduled + timedelta(minutes=2):
                 return now.date().isoformat()
+            return None
+
+        if schedule_type == "quota_random":
+            state = self.db.get_quota_state(task["id"])
+            if not state:
+                return None
+            index = int(state["current_index"])
+            planned = state["planned_times"]
+            if index >= len(planned):
+                return None
+            due_at = self._parse_datetime(planned[index])
+            if due_at and now >= due_at:
+                return f"{state['period_start_at']}#{index}"
             return None
 
         next_run_at = self.db.get_next_run_at(task["id"])
@@ -134,7 +158,7 @@ class DailyScheduler:
 
     def _needs_initial_schedule(self, task: dict[str, Any]) -> bool:
         schedule = self._schedule(task)
-        return schedule["type"] != "fixed" and not self.db.get_next_run_at(task["id"])
+        return schedule["type"] not in {"fixed", "quota_random"} and not self.db.get_next_run_at(task["id"])
 
     def _schedule_initial_run(self, task: dict[str, Any], now: datetime) -> None:
         schedule = self._schedule(task)
@@ -172,6 +196,9 @@ class DailyScheduler:
         if schedule["type"] == "fixed":
             self.db.clear_next_run_at(task["id"])
             return
+        if schedule["type"] == "quota_random":
+            self._reset_quota_if_complete(task, now)
+            return
 
         value = self._interval_value(schedule)
         unit = schedule["unit"]
@@ -184,6 +211,168 @@ class DailyScheduler:
             value,
             unit,
         )
+
+    def _ensure_quota_schedule(self, task: dict[str, Any], now: datetime) -> None:
+        state = self.db.get_quota_state(task["id"])
+        schedule = self._schedule(task)
+        period_seconds = self._duration_seconds(schedule.get("period", "24h"))
+        count = int(schedule.get("count", 1))
+        if state:
+            period_end = self._parse_datetime(state["period_end_at"])
+            if period_end and now < period_end and int(state["current_index"]) < int(state["count"]):
+                return
+            start_at = period_end if period_end and period_end > now else now
+        else:
+            start_at = now
+        self._create_quota_period(task, start_at, period_seconds, count)
+
+    def _reset_quota_if_complete(self, task: dict[str, Any], now: datetime) -> None:
+        state = self.db.get_quota_state(task["id"])
+        if not state:
+            return
+        current_index = int(state["current_index"])
+        period_end = self._parse_datetime(state["period_end_at"])
+        if current_index < int(state["count"]) and period_end and now < period_end:
+            return
+        schedule = self._schedule(task)
+        start_at = period_end if period_end and period_end > now else now
+        self._create_quota_period(
+            task,
+            start_at,
+            self._duration_seconds(schedule.get("period", "24h")),
+            int(schedule.get("count", 1)),
+        )
+
+    def _create_quota_period(
+        self,
+        task: dict[str, Any],
+        start_at: datetime,
+        period_seconds: int,
+        count: int,
+    ) -> None:
+        end_at = start_at + timedelta(seconds=period_seconds)
+        schedule = self._schedule(task)
+        min_gap_seconds = int(schedule.get("min_gap_minutes", 8)) * 60
+        planned = self._generate_quota_times(task, start_at, end_at, count, min_gap_seconds)
+        effective_count = len(planned)
+        self.db.set_quota_state(
+            task["id"],
+            start_at.isoformat(),
+            end_at.isoformat(),
+            period_seconds,
+            effective_count,
+            0,
+            [item.isoformat() for item in planned],
+        )
+        logger.info(
+            "Quota period scheduled: %s start=%s end=%s count=%s requested_count=%s",
+            task["id"],
+            start_at.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            end_at.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            effective_count,
+            count,
+        )
+        self._log_quota_plan(task, start_at, planned)
+
+    def _generate_quota_times(
+        self,
+        task: dict[str, Any],
+        start_at: datetime,
+        end_at: datetime,
+        count: int,
+        min_gap_seconds: int,
+    ) -> list[datetime]:
+        period_seconds = max(int((end_at - start_at).total_seconds()), 1)
+        max_count = (period_seconds // max(min_gap_seconds, 1)) + 1 if min_gap_seconds else count
+        if min_gap_seconds and count > max_count:
+            logger.warning(
+                "Task %s count=%s is too dense for min_gap=%ss in period=%ss; using max feasible count=%s",
+                task["id"],
+                count,
+                min_gap_seconds,
+                period_seconds,
+                max_count,
+            )
+            count = max_count
+
+        offsets: list[int] = []
+        attempts = 0
+        while len(offsets) < count and attempts < count * 500:
+            attempts += 1
+            candidate = self._weighted_quota_offset(task, start_at, period_seconds)
+            if all(abs(candidate - existing) >= min_gap_seconds for existing in offsets):
+                offsets.append(candidate)
+
+        while len(offsets) < count:
+            candidate = random.randrange(0, period_seconds + 1)
+            if all(abs(candidate - existing) >= min_gap_seconds for existing in offsets):
+                offsets.append(candidate)
+            elif min_gap_seconds == 0:
+                offsets.append(candidate)
+
+        offsets.sort()
+        return [start_at + timedelta(seconds=offset) for offset in offsets]
+
+    def _log_quota_plan(self, task: dict[str, Any], start_at: datetime, planned: list[datetime]) -> None:
+        if not planned:
+            logger.warning("Quota plan is empty: %s", task["id"])
+            return
+
+        lines = []
+        previous = start_at
+        for index, planned_at in enumerate(planned, start=1):
+            gap_seconds = max(int((planned_at - previous).total_seconds()), 0)
+            quiet_mark = " quiet" if self._is_quiet_time(task, planned_at) else ""
+            item = "#{:02d} {} (+{}){}".format(
+                index,
+                planned_at.strftime("%Y-%m-%d %H:%M:%S %Z"),
+                self._format_duration(gap_seconds),
+                quiet_mark,
+            )
+            lines.append(item)
+            previous = planned_at
+
+        logger.info("Quota plan for %s:\n%s", task["id"], "\n".join(lines))
+
+    def _weighted_quota_offset(self, task: dict[str, Any], start_at: datetime, period_seconds: int) -> int:
+        for _ in range(200):
+            candidate = random.randrange(0, period_seconds + 1)
+            candidate_time = start_at + timedelta(seconds=candidate)
+            if not self._is_quiet_time(task, candidate_time):
+                return candidate
+            if random.randrange(50) == 0:
+                return candidate
+        return random.randrange(0, period_seconds + 1)
+
+    def _duration_seconds(self, value: str) -> int:
+        text = str(value).strip().lower() or "24h"
+        unit = text[-1]
+        amount = int(text[:-1])
+        return amount * UNIT_SECONDS[unit]
+
+    def _format_duration(self, seconds: int) -> str:
+        seconds = max(int(seconds), 0)
+        days, remainder = divmod(seconds, UNIT_SECONDS["d"])
+        hours, remainder = divmod(remainder, UNIT_SECONDS["h"])
+        minutes, seconds = divmod(remainder, UNIT_SECONDS["m"])
+        parts = []
+        if days:
+            parts.append(f"{days}d")
+        if hours:
+            parts.append(f"{hours}h")
+        if minutes:
+            parts.append(f"{minutes}m")
+        if seconds or not parts:
+            parts.append(f"{seconds}s")
+        return "".join(parts)
+
+    def _advance_quota_if_needed(self, task: dict[str, Any], schedule: dict[str, Any]) -> None:
+        if schedule["type"] != "quota_random":
+            return
+        state = self.db.get_quota_state(task["id"])
+        if not state:
+            return
+        self.db.advance_quota_index(task["id"], int(state["current_index"]) + 1)
 
     def _should_delay_fixed(self, task: dict[str, Any], now: datetime, due_key: str) -> bool:
         if self.fixed_gap_minutes <= 0 or due_key.endswith("#delayed"):
@@ -239,6 +428,8 @@ class DailyScheduler:
         if schedule["type"] == "interval":
             start = f" from {schedule['start_at']}" if schedule.get("start_at") else ""
             return f"every {schedule['every']}{schedule['unit']}{start}"
+        if schedule["type"] == "quota_random":
+            return f"quota {schedule.get('count', 1)} per {schedule.get('period', '24h')}"
         values = ",".join(str(item) for item in schedule["values"])
         start = f" from {schedule['start_at']}" if schedule.get("start_at") else ""
         return f"random [{values}]{schedule['unit']}{start}"
@@ -291,6 +482,7 @@ class DailyScheduler:
             if message_sent:
                 self.db.add_chat_message_event(task["id"], chat_key, started_at.isoformat())
                 self._advance_chat_if_needed(task, self._schedule(task))
+                self._advance_quota_if_needed(task, self._schedule(task))
 
             self.db.finish_run(run_id, "success", "Task completed")
             logger.info("Task completed: %s", name)

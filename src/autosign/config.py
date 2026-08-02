@@ -6,7 +6,7 @@ from typing import Any
 
 
 VALID_TIME_UNITS = {"s", "m", "h", "d"}
-VALID_SCHEDULE_TYPES = {"fixed", "interval", "random_interval"}
+VALID_SCHEDULE_TYPES = {"fixed", "interval", "random_interval", "quota_random"}
 
 
 @dataclass(frozen=True)
@@ -116,12 +116,16 @@ def _validate_time(task_id: str, value: Any) -> None:
 
     schedule_type = value.get("type", "fixed")
     if schedule_type not in VALID_SCHEDULE_TYPES:
-        raise ConfigError(f"Task {task_id} time.type must be fixed/interval/random_interval")
+        raise ConfigError(f"Task {task_id} time.type must be fixed/interval/random_interval/quota_random")
 
     if schedule_type == "fixed":
         at = str(value.get("at", "")).strip()
         if not _valid_hhmm(at):
             raise ConfigError(f"Task {task_id} fixed time.at must be HH:MM, for example 21:35")
+        return
+
+    if schedule_type == "quota_random":
+        _validate_quota_random(task_id, value)
         return
 
     unit = str(value.get("unit", "")).strip().lower()
@@ -143,6 +147,33 @@ def _validate_time(task_id: str, value: Any) -> None:
         raise ConfigError(f"Task {task_id} random_interval time.values must be a non-empty list")
     if not all(isinstance(item, int) and item > 0 for item in values):
         raise ConfigError(f"Task {task_id} random_interval time.values must contain only positive integers")
+
+
+def _validate_quota_random(task_id: str, value: dict[str, Any]) -> None:
+    period = str(value.get("period", "24h")).strip()
+    if _duration_seconds(period) is None:
+        raise ConfigError(f"Task {task_id} quota_random time.period must look like 10m/1h/1d")
+
+    count = value.get("count", 1)
+    if not isinstance(count, int) or count <= 0:
+        raise ConfigError(f"Task {task_id} quota_random time.count must be a positive integer")
+
+    min_gap_minutes = value.get("min_gap_minutes", 8)
+    if not isinstance(min_gap_minutes, int) or min_gap_minutes < 8:
+        raise ConfigError(f"Task {task_id} quota_random time.min_gap_minutes must be an integer >= 8")
+
+
+def _duration_seconds(value: str) -> int | None:
+    if len(value) < 2:
+        return None
+    unit = value[-1].lower()
+    number = value[:-1]
+    if unit not in VALID_TIME_UNITS or not number.isdigit():
+        return None
+    amount = int(number)
+    if amount <= 0:
+        return None
+    return amount * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
 
 
 def _validate_quiet_period(scope: str, value: Any) -> None:

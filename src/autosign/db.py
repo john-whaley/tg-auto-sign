@@ -1,8 +1,9 @@
 import sqlite3
+import json
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class Database:
@@ -47,6 +48,10 @@ class Database:
             self._apply_v4()
             self.conn.execute("INSERT INTO schema_migrations(version) VALUES (4)")
 
+        if 5 not in applied:
+            self._apply_v5()
+            self.conn.execute("INSERT INTO schema_migrations(version) VALUES (5)")
+
         self.conn.commit()
 
     def _apply_v1(self) -> None:
@@ -79,6 +84,22 @@ class Database:
             CREATE TABLE IF NOT EXISTS message_state (
                 task_id TEXT PRIMARY KEY,
                 next_index INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
+    def _apply_v5(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS quota_schedule_state (
+                task_id TEXT PRIMARY KEY,
+                period_start_at TEXT NOT NULL,
+                period_end_at TEXT NOT NULL,
+                period_seconds INTEGER NOT NULL,
+                count INTEGER NOT NULL,
+                current_index INTEGER NOT NULL DEFAULT 0,
+                planned_times TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             """
@@ -212,6 +233,88 @@ class Database:
                 updated_at = CURRENT_TIMESTAMP
             """,
             (task_id, next_index),
+        )
+        self.conn.commit()
+
+    def get_quota_state(self, task_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            """
+            SELECT task_id, period_start_at, period_end_at, period_seconds, count,
+                   current_index, planned_times
+            FROM quota_schedule_state
+            WHERE task_id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["planned_times"] = json.loads(data["planned_times"])
+        return data
+
+    def set_quota_state(
+        self,
+        task_id: str,
+        period_start_at: str,
+        period_end_at: str,
+        period_seconds: int,
+        count: int,
+        current_index: int,
+        planned_times: list[str],
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO quota_schedule_state(
+                task_id, period_start_at, period_end_at, period_seconds, count,
+                current_index, planned_times, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(task_id) DO UPDATE SET
+                period_start_at = excluded.period_start_at,
+                period_end_at = excluded.period_end_at,
+                period_seconds = excluded.period_seconds,
+                count = excluded.count,
+                current_index = excluded.current_index,
+                planned_times = excluded.planned_times,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (
+                task_id,
+                period_start_at,
+                period_end_at,
+                period_seconds,
+                count,
+                current_index,
+                json.dumps(planned_times),
+            ),
+        )
+        self.conn.commit()
+
+    def advance_quota_index(self, task_id: str, next_index: int) -> None:
+        self.conn.execute(
+            """
+            UPDATE quota_schedule_state
+            SET current_index = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE task_id = ?
+            """,
+            (next_index, task_id),
+        )
+        self.conn.commit()
+
+    def update_quota_planned_time(self, task_id: str, index: int, planned_at: str) -> None:
+        state = self.get_quota_state(task_id)
+        if not state:
+            return
+        planned_times = list(state["planned_times"])
+        if index < 0 or index >= len(planned_times):
+            return
+        planned_times[index] = planned_at
+        self.conn.execute(
+            """
+            UPDATE quota_schedule_state
+            SET planned_times = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE task_id = ?
+            """,
+            (json.dumps(planned_times), task_id),
         )
         self.conn.commit()
 

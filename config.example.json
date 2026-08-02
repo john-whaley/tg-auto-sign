@@ -103,6 +103,28 @@
           "mode": "rotate"
         }
       ]
+    },
+    {
+      "id": "quota_random_message",
+      "enabled": false,
+      "name": "24小时内随机发25次",
+      "chat": [
+        "-1001111111111",
+        "-1002222222222"
+      ],
+      "time": {
+        "type": "quota_random",
+        "period": "24h",
+        "count": 25,
+        "min_gap_minutes": 8
+      },
+      "actions": [
+        {
+          "type": "message",
+          "texts": ["配额随机文本1", "配额随机文本2", "配额随机文本3"],
+          "mode": "rotate"
+        }
+      ]
     }
   ]
 }
