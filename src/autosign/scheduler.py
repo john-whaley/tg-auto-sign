@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from .db import Database
 from .telegram_client import TelegramUserClient, normalize_chat
+from .text_source import RemoteTextSourceError, lease_remote_texts
 
 logger = logging.getLogger(__name__)
 
@@ -504,19 +505,67 @@ class DailyScheduler:
         logger.info("Checkin action completed, response: %s", response[:200] if response else "no response")
 
     async def _run_message(self, run_id: int, index: int, task_id: str, chat: str | int, action: dict[str, Any]) -> None:
-        texts = [str(t).strip() for t in action["texts"] if str(t).strip()]
-        mode = action.get("mode", "fixed")
-
-        if mode == "random":
-            text = random.choice(texts)
-        elif mode == "rotate":
-            text = texts[self.db.next_message_index(task_id, len(texts))]
+        if "text_source" in action:
+            text = await self._next_remote_text(task_id, index, action["text_source"])
         else:
-            text = texts[0]
+            texts = [str(t).strip() for t in action["texts"] if str(t).strip()]
+            mode = action.get("mode", "fixed")
+
+            if mode == "random":
+                text = random.choice(texts)
+            elif mode == "rotate":
+                text = texts[self.db.next_message_index(task_id, len(texts))]
+            else:
+                text = texts[0]
 
         response = await self.tg.send_text(chat, text)
         self.db.log_action(run_id, index, "message", "success", text, response)
         logger.info("Message action completed: %s", text[:80])
+
+    async def _next_remote_text(self, task_id: str, action_index: int, source: dict[str, Any]) -> str:
+        source_key = self._text_source_key(source)
+        state = self.db.get_text_cycle(task_id, action_index)
+        if state and state["source_key"] == source_key:
+            texts = [str(item).strip() for item in state["cycle_texts"] if str(item).strip()]
+            next_index = int(state["next_index"])
+            if texts and next_index < len(texts):
+                self.db.advance_text_cycle(task_id, action_index, next_index + 1)
+                return texts[next_index]
+
+        texts, lease_id = await self._lease_or_reuse_remote_texts(task_id, action_index, source, source_key, state)
+        self.db.set_text_cycle(task_id, action_index, source_key, texts, 1, lease_id)
+        return texts[0]
+
+    async def _lease_or_reuse_remote_texts(
+        self,
+        task_id: str,
+        action_index: int,
+        source: dict[str, Any],
+        source_key: str,
+        state: dict[str, Any] | None,
+    ) -> tuple[list[str], str | None]:
+        try:
+            leased = await lease_remote_texts(source, task_id)
+            return leased["texts"], leased.get("lease_id")
+        except RemoteTextSourceError as exc:
+            if state and state["source_key"] == source_key:
+                cached = [str(item).strip() for item in state["cycle_texts"] if str(item).strip()]
+                if cached:
+                    logger.warning(
+                        "Remote text lease failed, reusing cached cycle: task=%s action=%s error=%s",
+                        task_id,
+                        action_index,
+                        exc,
+                    )
+                    return cached, str(state.get("lease_id") or "") or None
+            raise
+
+    def _text_source_key(self, source: dict[str, Any]) -> str:
+        source_type = str(source.get("type", "remote_library")).strip()
+        url = str(source.get("url", "")).strip().rstrip("/")
+        library_id = str(source.get("library_id", "default")).strip() or "default"
+        count = int(source.get("count", 1))
+        return f"{source_type}|{url}|{library_id}|{count}"
 
     def _log_next_tasks(self) -> None:
         enabled = [t for t in self.config["tasks"] if t.get("enabled", True)]

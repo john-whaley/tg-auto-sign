@@ -250,6 +250,43 @@ docker compose up -d --build
 
 程序启动时会自动执行数据库迁移。本次多群轮换新增的 `chat_state` 表也会自动创建，不需要你手动更新数据库。
 
+## 远程 texts-service 文本库
+
+`message` 动作现在支持从独立的 `texts-service` 获取一轮文本。旧的 `texts` 配置继续可用，不需要修改。
+
+先在 `.env` 里配置 texts-service 的 API token：
+
+```env
+TEXTS_API_TOKEN=你的_texts-service_ADMIN_TOKEN
+```
+
+然后在任务里把 `texts` 换成 `text_source`：
+
+```json
+{
+  "type": "message",
+  "text_source": {
+    "type": "remote_library",
+    "url": "https://texts.example.com",
+    "library_id": "sousuoqun_keywords",
+    "count": 20,
+    "token_env": "TEXTS_API_TOKEN",
+    "client_id": "vps-a-account-1",
+    "timeout_seconds": 10
+  }
+}
+```
+
+运行逻辑：
+
+- 第一次执行时，请求 `texts-service` 的 `/api/libraries/{library_id}/lease`，拿到 `count` 条文本。
+- 拿到的一轮文本会缓存在本地数据库 `text_cycle_state` 中，并按原来的 rotate 方式逐条发送。
+- 一轮用完后，再请求 `texts-service` 获取下一轮。
+- 如果远程服务暂时连不上，但本地已有上一轮缓存，会复用上一轮文本，避免任务直接中断。
+- 如果从未成功获取过文本，远程服务又不可用，则本次 message 动作会失败并记录错误。
+
+本次新增的 `text_cycle_state` 表会在程序启动时自动迁移创建，不需要手动更新数据库。
+
 ## 注意
 
 - Telegram 对用户账号自动化比较敏感，不要高频发言，也不要在大量群组同一分钟集中触发。

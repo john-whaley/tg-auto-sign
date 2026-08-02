@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 class Database:
@@ -52,6 +52,10 @@ class Database:
             self._apply_v5()
             self.conn.execute("INSERT INTO schema_migrations(version) VALUES (5)")
 
+        if 6 not in applied:
+            self._apply_v6()
+            self.conn.execute("INSERT INTO schema_migrations(version) VALUES (6)")
+
         self.conn.commit()
 
     def _apply_v1(self) -> None:
@@ -89,33 +93,6 @@ class Database:
             """
         )
 
-    def _apply_v5(self) -> None:
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS quota_schedule_state (
-                task_id TEXT PRIMARY KEY,
-                period_start_at TEXT NOT NULL,
-                period_end_at TEXT NOT NULL,
-                period_seconds INTEGER NOT NULL,
-                count INTEGER NOT NULL,
-                current_index INTEGER NOT NULL DEFAULT 0,
-                planned_times TEXT NOT NULL,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            """
-        )
-
-    def _apply_v4(self) -> None:
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS chat_state (
-                task_id TEXT PRIMARY KEY,
-                next_index INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            """
-        )
-
     def _apply_v2(self) -> None:
         self.conn.executescript(
             """
@@ -142,6 +119,49 @@ class Database:
 
             CREATE INDEX IF NOT EXISTS idx_chat_message_events_chat_sent
             ON chat_message_events(chat_key, sent_at);
+            """
+        )
+
+    def _apply_v4(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS chat_state (
+                task_id TEXT PRIMARY KEY,
+                next_index INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
+    def _apply_v5(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS quota_schedule_state (
+                task_id TEXT PRIMARY KEY,
+                period_start_at TEXT NOT NULL,
+                period_end_at TEXT NOT NULL,
+                period_seconds INTEGER NOT NULL,
+                count INTEGER NOT NULL,
+                current_index INTEGER NOT NULL DEFAULT 0,
+                planned_times TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
+    def _apply_v6(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS text_cycle_state (
+                task_id TEXT NOT NULL,
+                action_index INTEGER NOT NULL,
+                source_key TEXT NOT NULL,
+                cycle_texts TEXT NOT NULL,
+                next_index INTEGER NOT NULL DEFAULT 0,
+                lease_id TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(task_id, action_index)
+            );
             """
         )
 
@@ -315,6 +335,57 @@ class Database:
             WHERE task_id = ?
             """,
             (json.dumps(planned_times), task_id),
+        )
+        self.conn.commit()
+
+    def get_text_cycle(self, task_id: str, action_index: int) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            """
+            SELECT task_id, action_index, source_key, cycle_texts, next_index, lease_id
+            FROM text_cycle_state
+            WHERE task_id = ? AND action_index = ?
+            """,
+            (task_id, action_index),
+        ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["cycle_texts"] = json.loads(data["cycle_texts"])
+        return data
+
+    def set_text_cycle(
+        self,
+        task_id: str,
+        action_index: int,
+        source_key: str,
+        cycle_texts: list[str],
+        next_index: int = 0,
+        lease_id: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO text_cycle_state(
+                task_id, action_index, source_key, cycle_texts, next_index, lease_id, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(task_id, action_index) DO UPDATE SET
+                source_key = excluded.source_key,
+                cycle_texts = excluded.cycle_texts,
+                next_index = excluded.next_index,
+                lease_id = excluded.lease_id,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (task_id, action_index, source_key, json.dumps(cycle_texts), next_index, lease_id),
+        )
+        self.conn.commit()
+
+    def advance_text_cycle(self, task_id: str, action_index: int, next_index: int) -> None:
+        self.conn.execute(
+            """
+            UPDATE text_cycle_state
+            SET next_index = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE task_id = ? AND action_index = ?
+            """,
+            (next_index, task_id, action_index),
         )
         self.conn.commit()
 

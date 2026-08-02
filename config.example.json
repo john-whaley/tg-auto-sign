@@ -125,6 +125,31 @@
           "mode": "rotate"
         }
       ]
+    },
+    {
+      "id": "remote_text_library_message",
+      "enabled": false,
+      "name": "从 texts-service 获取一轮文本",
+      "chat": "-1001111111111",
+      "time": {
+        "type": "random_interval",
+        "values": [30, 45, 60],
+        "unit": "m"
+      },
+      "actions": [
+        {
+          "type": "message",
+          "text_source": {
+            "type": "remote_library",
+            "url": "https://texts.example.com",
+            "library_id": "sousuoqun_keywords",
+            "count": 20,
+            "token_env": "TEXTS_API_TOKEN",
+            "client_id": "vps-a-account-1",
+            "timeout_seconds": 10
+          }
+        }
+      ]
     }
   ]
 }

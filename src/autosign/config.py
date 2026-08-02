@@ -220,11 +220,32 @@ def _validate_action(task_id: str, action: Any) -> None:
 
     if action_type == "message":
         texts = action.get("texts")
-        if not isinstance(texts, list) or not any(str(t).strip() for t in texts):
-            raise ConfigError(f"Task {task_id} message action must contain texts")
+        text_source = action.get("text_source")
+        has_texts = isinstance(texts, list) and any(str(t).strip() for t in texts)
+        has_source = isinstance(text_source, dict)
+        if has_texts == has_source:
+            raise ConfigError(f"Task {task_id} message action must contain exactly one of texts/text_source")
+        if has_source:
+            _validate_text_source(task_id, text_source)
         mode = action.get("mode", "fixed")
         if mode not in {"fixed", "rotate", "random"}:
             raise ConfigError(f"Task {task_id} message mode must be fixed/rotate/random")
         return
 
     raise ConfigError(f"Task {task_id} contains unknown action type: {action_type}")
+
+
+def _validate_text_source(task_id: str, source: dict[str, Any]) -> None:
+    source_type = str(source.get("type", "")).strip()
+    if source_type != "remote_library":
+        raise ConfigError(f"Task {task_id} text_source.type must be remote_library")
+    if not str(source.get("url", "")).strip():
+        raise ConfigError(f"Task {task_id} remote_library.url is required")
+    if not str(source.get("library_id", "")).strip():
+        raise ConfigError(f"Task {task_id} remote_library.library_id is required")
+    count = source.get("count")
+    if not isinstance(count, int) or count <= 0:
+        raise ConfigError(f"Task {task_id} remote_library.count must be a positive integer")
+    timeout = source.get("timeout_seconds", 10)
+    if not isinstance(timeout, int) or timeout <= 0:
+        raise ConfigError(f"Task {task_id} remote_library.timeout_seconds must be a positive integer")
