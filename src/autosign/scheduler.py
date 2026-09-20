@@ -47,6 +47,8 @@ class DailyScheduler:
             schedule = self._schedule(task)
             if schedule["type"] == "quota_random":
                 self._ensure_quota_schedule(task, now)
+            elif schedule["type"] == "growth_quota_random":
+                self._ensure_growth_schedule(task, now)
 
             if self._needs_initial_schedule(task):
                 self._schedule_initial_run(task, now)
@@ -73,6 +75,12 @@ class DailyScheduler:
                         self.db.update_quota_planned_time(
                             task["id"], int(state["current_index"]), delayed_at.isoformat()
                         )
+                elif schedule["type"] == "growth_quota_random":
+                    state = self.db.get_growth_state(task["id"])
+                    if state:
+                        self.db.update_growth_planned_time(
+                            task["id"], int(state["current_index"]), delayed_at.isoformat()
+                        )
                 else:
                     self.db.set_next_run_at(task["id"], delayed_at.isoformat())
                 logger.info("Task delayed by recent same-chat message: %s -> %s", task["id"], delayed_at.isoformat())
@@ -86,6 +94,7 @@ class DailyScheduler:
                 self.db.finish_run(run_id, "skipped", "Skipped by quiet_period")
                 logger.info("Task skipped by quiet_period: %s", task["id"])
                 self._advance_quota_if_needed(task, schedule)
+                self._advance_growth_if_needed(task, schedule)
                 self._schedule_next_if_needed(task, now)
                 continue
 
@@ -120,6 +129,19 @@ class DailyScheduler:
             due_at = self._parse_datetime(planned[index])
             if due_at and now >= due_at:
                 return f"{state['period_start_at']}#{index}"
+            return None
+
+        if schedule_type == "growth_quota_random":
+            state = self.db.get_growth_state(task["id"])
+            if not state:
+                return None
+            index = int(state["current_index"])
+            planned = state["planned_times"]
+            if index >= len(planned):
+                return None
+            due_at = self._parse_datetime(planned[index])
+            if due_at and now >= due_at:
+                return f"{state['current_date']}#{index}"
             return None
 
         next_run_at = self.db.get_next_run_at(task["id"])
@@ -159,7 +181,7 @@ class DailyScheduler:
 
     def _needs_initial_schedule(self, task: dict[str, Any]) -> bool:
         schedule = self._schedule(task)
-        return schedule["type"] not in {"fixed", "quota_random"} and not self.db.get_next_run_at(task["id"])
+        return schedule["type"] not in {"fixed", "quota_random", "growth_quota_random"} and not self.db.get_next_run_at(task["id"])
 
     def _schedule_initial_run(self, task: dict[str, Any], now: datetime) -> None:
         schedule = self._schedule(task)
@@ -199,6 +221,9 @@ class DailyScheduler:
             return
         if schedule["type"] == "quota_random":
             self._reset_quota_if_complete(task, now)
+            return
+        if schedule["type"] == "growth_quota_random":
+            self._reset_growth_if_complete(task, now)
             return
 
         value = self._interval_value(schedule)
@@ -375,6 +400,188 @@ class DailyScheduler:
             return
         self.db.advance_quota_index(task["id"], int(state["current_index"]) + 1)
 
+    def _ensure_growth_schedule(self, task: dict[str, Any], now: datetime) -> None:
+        state = self.db.get_growth_state(task["id"])
+        schedule = self._schedule(task)
+        if not state or self._growth_config_changed(state, schedule):
+            self._create_growth_plan(task, now)
+            return
+        self._ensure_growth_day(task, now, state)
+
+    def _growth_config_changed(self, state: dict[str, Any], schedule: dict[str, Any]) -> bool:
+        expected_days = max(int(schedule.get("days", 30)), len(self._growth_counts(int(schedule["max_count"]))))
+        return (
+            int(state["max_count"]) != int(schedule["max_count"])
+            or int(state["min_gap_minutes"]) != int(schedule.get("min_gap_minutes", 8))
+            or int(state["effective_days"]) != expected_days
+        )
+
+    def _create_growth_plan(self, task: dict[str, Any], now: datetime) -> None:
+        schedule = self._schedule(task)
+        requested_days = int(schedule.get("days", 30))
+        max_count = int(schedule["max_count"])
+        min_gap_minutes = int(schedule.get("min_gap_minutes", 8))
+        counts = self._growth_counts(max_count)
+        effective_days = max(requested_days, len(counts))
+        plan = self._growth_plan(now.date(), effective_days, counts)
+        current_count = self._growth_count_for_date(plan, now.date(), max_count)
+        planned = self._create_growth_day_times(task, now, current_count, min_gap_minutes)
+        effective_count = len(planned)
+        self.db.set_growth_state(
+            task["id"],
+            now.date().isoformat(),
+            effective_days,
+            max_count,
+            min_gap_minutes,
+            plan,
+            now.date().isoformat(),
+            effective_count,
+            0,
+            [item.isoformat() for item in planned],
+        )
+        logger.info(
+            "Growth plan scheduled: %s start=%s requested_days=%s effective_days=%s max_count=%s",
+            task["id"],
+            now.date().isoformat(),
+            requested_days,
+            effective_days,
+            max_count,
+        )
+        self._log_growth_plan(task["id"], plan, max_count)
+        self._log_growth_day(task["id"], now.date().isoformat(), current_count, planned)
+
+    def _ensure_growth_day(self, task: dict[str, Any], now: datetime, state: dict[str, Any]) -> None:
+        today = now.date().isoformat()
+        if state["current_date"] == today:
+            return
+        max_count = int(state["max_count"])
+        min_gap_minutes = int(state["min_gap_minutes"])
+        current_count = self._growth_count_for_date(state["growth_plan"], now.date(), max_count)
+        planned = self._create_growth_day_times(task, now, current_count, min_gap_minutes)
+        effective_count = len(planned)
+        self.db.set_growth_state(
+            task["id"],
+            state["plan_start_date"],
+            int(state["effective_days"]),
+            max_count,
+            min_gap_minutes,
+            state["growth_plan"],
+            today,
+            effective_count,
+            0,
+            [item.isoformat() for item in planned],
+        )
+        self._log_growth_day(task["id"], today, current_count, planned)
+
+    def _reset_growth_if_complete(self, task: dict[str, Any], now: datetime) -> None:
+        state = self.db.get_growth_state(task["id"])
+        if not state:
+            return
+        if int(state["current_index"]) < int(state["current_count"]):
+            return
+        self._ensure_growth_day(task, now, state)
+
+    def _create_growth_day_times(
+        self,
+        task: dict[str, Any],
+        now: datetime,
+        count: int,
+        min_gap_minutes: int,
+    ) -> list[datetime]:
+        if count <= 0:
+            return []
+        start_at = now if now.time() != time(0, 0) else now.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_at = now.replace(hour=23, minute=59, second=59, microsecond=0)
+        if start_at >= end_at:
+            return []
+        return self._generate_quota_times(task, start_at, end_at, count, min_gap_minutes * 60)
+
+    def _growth_counts(self, max_count: int) -> list[int]:
+        counts = [1]
+        for value in range(2, max_count + 1):
+            if self._is_prime(value):
+                counts.append(value)
+        if counts[-1] != max_count:
+            counts.append(max_count)
+        return sorted(set(counts))
+
+    def _is_prime(self, value: int) -> bool:
+        if value < 2:
+            return False
+        for factor in range(2, int(value ** 0.5) + 1):
+            if value % factor == 0:
+                return False
+        return True
+
+    def _growth_plan(self, start_date, effective_days: int, counts: list[int]) -> list[dict[str, Any]]:
+        if len(counts) == 1:
+            day_offsets = [0]
+        elif effective_days == len(counts):
+            day_offsets = list(range(len(counts)))
+        else:
+            middle = sorted(random.sample(range(1, effective_days - 1), len(counts) - 2))
+            day_offsets = [0, *middle, effective_days - 1]
+        return [
+            {
+                "date": (start_date + timedelta(days=offset)).isoformat(),
+                "count": count,
+            }
+            for offset, count in zip(day_offsets, counts)
+        ]
+
+    def _growth_count_for_date(self, plan: list[dict[str, Any]], current_date, max_count: int) -> int:
+        current = current_date.isoformat()
+        if current > plan[-1]["date"]:
+            return max_count
+        for item in plan:
+            if item["date"] == current:
+                return int(item["count"])
+        return 0
+
+    def _log_growth_plan(self, task_id: str, plan: list[dict[str, Any]], max_count: int) -> None:
+        lines = [f"#{index:02d} {item['date']} count={item['count']}" for index, item in enumerate(plan, start=1)]
+        logger.info(
+            "Growth plan for %s:\n%s\nafter %s count=%s every day",
+            task_id,
+            "\n".join(lines),
+            plan[-1]["date"],
+            max_count,
+        )
+
+    def _log_growth_day(self, task_id: str, day: str, count: int, planned: list[datetime]) -> None:
+        if count <= 0:
+            logger.info("Growth day scheduled: %s date=%s count=0", task_id, day)
+            return
+        lines = []
+        previous = planned[0].replace(hour=0, minute=0, second=0, microsecond=0)
+        for index, planned_at in enumerate(planned, start=1):
+            gap_seconds = max(int((planned_at - previous).total_seconds()), 0)
+            quiet_mark = " quiet" if self._is_quiet_time(self._task_for_log(task_id), planned_at) else ""
+            lines.append(
+                "#{:02d} {} (+{}){}".format(
+                    index,
+                    planned_at.strftime("%Y-%m-%d %H:%M:%S %Z"),
+                    self._format_duration(gap_seconds),
+                    quiet_mark,
+                )
+            )
+            previous = planned_at
+        logger.info("Growth day plan for %s date=%s target_count=%s actual_count=%s:\n%s", task_id, day, count, len(planned), "\n".join(lines))
+
+    def _task_for_log(self, task_id: str) -> dict[str, Any]:
+        for task in self.config["tasks"]:
+            if task["id"] == task_id:
+                return task
+        return {"quiet_period": self.config.get("quiet_period", DEFAULT_QUIET_PERIOD)}
+
+    def _advance_growth_if_needed(self, task: dict[str, Any], schedule: dict[str, Any]) -> None:
+        if schedule["type"] != "growth_quota_random":
+            return
+        state = self.db.get_growth_state(task["id"])
+        if not state:
+            return
+        self.db.advance_growth_index(task["id"], int(state["current_index"]) + 1)
+
     def _should_delay_fixed(self, task: dict[str, Any], now: datetime, due_key: str) -> bool:
         if self.fixed_gap_minutes <= 0 or due_key.endswith("#delayed"):
             return False
@@ -431,6 +638,8 @@ class DailyScheduler:
             return f"every {schedule['every']}{schedule['unit']}{start}"
         if schedule["type"] == "quota_random":
             return f"quota {schedule.get('count', 1)} per {schedule.get('period', '24h')}"
+        if schedule["type"] == "growth_quota_random":
+            return f"growth quota max {schedule['max_count']} over {schedule.get('days', 30)}d"
         values = ",".join(str(item) for item in schedule["values"])
         start = f" from {schedule['start_at']}" if schedule.get("start_at") else ""
         return f"random [{values}]{schedule['unit']}{start}"
@@ -484,6 +693,7 @@ class DailyScheduler:
                 self.db.add_chat_message_event(task["id"], chat_key, started_at.isoformat())
                 self._advance_chat_if_needed(task, self._schedule(task))
                 self._advance_quota_if_needed(task, self._schedule(task))
+                self._advance_growth_if_needed(task, self._schedule(task))
 
             self.db.finish_run(run_id, "success", "Task completed")
             logger.info("Task completed: %s", name)

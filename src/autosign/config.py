@@ -6,7 +6,7 @@ from typing import Any
 
 
 VALID_TIME_UNITS = {"s", "m", "h", "d"}
-VALID_SCHEDULE_TYPES = {"fixed", "interval", "random_interval", "quota_random"}
+VALID_SCHEDULE_TYPES = {"fixed", "interval", "random_interval", "quota_random", "growth_quota_random"}
 
 
 @dataclass(frozen=True)
@@ -116,7 +116,7 @@ def _validate_time(task_id: str, value: Any) -> None:
 
     schedule_type = value.get("type", "fixed")
     if schedule_type not in VALID_SCHEDULE_TYPES:
-        raise ConfigError(f"Task {task_id} time.type must be fixed/interval/random_interval/quota_random")
+        raise ConfigError(f"Task {task_id} time.type must be fixed/interval/random_interval/quota_random/growth_quota_random")
 
     if schedule_type == "fixed":
         at = str(value.get("at", "")).strip()
@@ -126,6 +126,10 @@ def _validate_time(task_id: str, value: Any) -> None:
 
     if schedule_type == "quota_random":
         _validate_quota_random(task_id, value)
+        return
+
+    if schedule_type == "growth_quota_random":
+        _validate_growth_quota_random(task_id, value)
         return
 
     unit = str(value.get("unit", "")).strip().lower()
@@ -161,6 +165,24 @@ def _validate_quota_random(task_id: str, value: dict[str, Any]) -> None:
     min_gap_minutes = value.get("min_gap_minutes", 8)
     if not isinstance(min_gap_minutes, int) or min_gap_minutes < 8:
         raise ConfigError(f"Task {task_id} quota_random time.min_gap_minutes must be an integer >= 8")
+
+
+def _validate_growth_quota_random(task_id: str, value: dict[str, Any]) -> None:
+    days = value.get("days", 30)
+    if not isinstance(days, int) or days <= 0:
+        raise ConfigError(f"Task {task_id} growth_quota_random time.days must be a positive integer")
+
+    max_count = value.get("max_count")
+    if not isinstance(max_count, int) or max_count <= 0:
+        raise ConfigError(f"Task {task_id} growth_quota_random time.max_count must be a positive integer")
+
+    min_gap_minutes = value.get("min_gap_minutes", 8)
+    if not isinstance(min_gap_minutes, int) or min_gap_minutes < 8:
+        raise ConfigError(f"Task {task_id} growth_quota_random time.min_gap_minutes must be an integer >= 8")
+
+    mode = value.get("mode", "sparse")
+    if mode != "sparse":
+        raise ConfigError(f"Task {task_id} growth_quota_random time.mode must be sparse")
 
 
 def _duration_seconds(value: str) -> int | None:

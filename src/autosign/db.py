@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 class Database:
@@ -55,6 +55,10 @@ class Database:
         if 6 not in applied:
             self._apply_v6()
             self.conn.execute("INSERT INTO schema_migrations(version) VALUES (6)")
+
+        if 7 not in applied:
+            self._apply_v7()
+            self.conn.execute("INSERT INTO schema_migrations(version) VALUES (7)")
 
         self.conn.commit()
 
@@ -161,6 +165,25 @@ class Database:
                 lease_id TEXT,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY(task_id, action_index)
+            );
+            """
+        )
+
+    def _apply_v7(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS growth_schedule_state (
+                task_id TEXT PRIMARY KEY,
+                plan_start_date TEXT NOT NULL,
+                effective_days INTEGER NOT NULL,
+                max_count INTEGER NOT NULL,
+                min_gap_minutes INTEGER NOT NULL,
+                growth_plan TEXT NOT NULL,
+                current_date TEXT NOT NULL,
+                current_count INTEGER NOT NULL DEFAULT 0,
+                current_index INTEGER NOT NULL DEFAULT 0,
+                planned_times TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             """
         )
@@ -331,6 +354,98 @@ class Database:
         self.conn.execute(
             """
             UPDATE quota_schedule_state
+            SET planned_times = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE task_id = ?
+            """,
+            (json.dumps(planned_times), task_id),
+        )
+        self.conn.commit()
+
+    def get_growth_state(self, task_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            """
+            SELECT task_id, plan_start_date, effective_days, max_count, min_gap_minutes,
+                   growth_plan, current_date, current_count, current_index, planned_times
+            FROM growth_schedule_state
+            WHERE task_id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["growth_plan"] = json.loads(data["growth_plan"])
+        data["planned_times"] = json.loads(data["planned_times"])
+        return data
+
+    def set_growth_state(
+        self,
+        task_id: str,
+        plan_start_date: str,
+        effective_days: int,
+        max_count: int,
+        min_gap_minutes: int,
+        growth_plan: list[dict[str, Any]],
+        current_date: str,
+        current_count: int,
+        current_index: int,
+        planned_times: list[str],
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO growth_schedule_state(
+                task_id, plan_start_date, effective_days, max_count, min_gap_minutes,
+                growth_plan, current_date, current_count, current_index, planned_times, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(task_id) DO UPDATE SET
+                plan_start_date = excluded.plan_start_date,
+                effective_days = excluded.effective_days,
+                max_count = excluded.max_count,
+                min_gap_minutes = excluded.min_gap_minutes,
+                growth_plan = excluded.growth_plan,
+                current_date = excluded.current_date,
+                current_count = excluded.current_count,
+                current_index = excluded.current_index,
+                planned_times = excluded.planned_times,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (
+                task_id,
+                plan_start_date,
+                effective_days,
+                max_count,
+                min_gap_minutes,
+                json.dumps(growth_plan),
+                current_date,
+                current_count,
+                current_index,
+                json.dumps(planned_times),
+            ),
+        )
+        self.conn.commit()
+
+    def advance_growth_index(self, task_id: str, next_index: int) -> None:
+        self.conn.execute(
+            """
+            UPDATE growth_schedule_state
+            SET current_index = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE task_id = ?
+            """,
+            (next_index, task_id),
+        )
+        self.conn.commit()
+
+    def update_growth_planned_time(self, task_id: str, index: int, planned_at: str) -> None:
+        state = self.get_growth_state(task_id)
+        if not state:
+            return
+        planned_times = list(state["planned_times"])
+        if index < 0 or index >= len(planned_times):
+            return
+        planned_times[index] = planned_at
+        self.conn.execute(
+            """
+            UPDATE growth_schedule_state
             SET planned_times = ?, updated_at = CURRENT_TIMESTAMP
             WHERE task_id = ?
             """,

@@ -85,11 +85,7 @@
       "id": "multi_group_random_message",
       "enabled": false,
       "name": "多群随机间隔轮流发言",
-      "chat": [
-        "-1001111111111",
-        "-1002222222222",
-        "-1003333333333"
-      ],
+      "chat": ["-1001111111111", "-1002222222222", "-1003333333333"],
       "time": {
         "type": "random_interval",
         "values": [33, 42, 58],
@@ -108,10 +104,7 @@
       "id": "quota_random_message",
       "enabled": false,
       "name": "24小时内随机发25次",
-      "chat": [
-        "-1001111111111",
-        "-1002222222222"
-      ],
+      "chat": ["-1001111111111", "-1002222222222"],
       "time": {
         "type": "quota_random",
         "period": "24h",
@@ -122,6 +115,26 @@
         {
           "type": "message",
           "texts": ["配额随机文本1", "配额随机文本2", "配额随机文本3"],
+          "mode": "rotate"
+        }
+      ]
+    },
+    {
+      "id": "growth_quota_message",
+      "enabled": false,
+      "name": "30天稀疏递增到每天25次",
+      "chat": "-1001111111111",
+      "time": {
+        "type": "growth_quota_random",
+        "days": 30,
+        "max_count": 25,
+        "min_gap_minutes": 8,
+        "mode": "sparse"
+      },
+      "actions": [
+        {
+          "type": "message",
+          "texts": ["递增文本1", "递增文本2", "递增文本3"],
           "mode": "rotate"
         }
       ]
